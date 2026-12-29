@@ -1,0 +1,134 @@
+namespace diffhance
+
+priv const CHUNK: u64 = 65536
+
+@derive(Copy)
+priv enum Side { Left, Right }
+
+priv struct Staged {
+    path: str
+    label: str
+    display: str
+}
+
+priv fn join(base: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, name)
+}
+
+priv fn stage_name(display: str, side: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.normalize_in(flavor, display)
+    if std.path.is_abs_in(flavor, path) {
+        let cwd = std.sys.Fs.resolve(".") ?? ""
+        if std.path.is_under_in(flavor, path, cwd) {
+            return std.path.relative_in(flavor, cwd, path)
+        }
+        path = std.path.file_name_in(flavor, path) ?? side.clone()
+    }
+    if path.starts_with("../") || (std.os.windows() && (path.starts_with("..\\") || std.path.has_win_prefix(path) || path.starts_with("\\"))) {
+        path = std.path.file_name_in(flavor, path) ?? side.clone()
+    }
+    if path == "." || path == ".." || path.is_empty() || (std.os.windows() && path.contains(":")) { return side.clone() }
+    move path
+}
+
+priv fn copy_input(src: str, dst: str, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Fs.copy_file rejects symlinks and non-regular inputs such as /dev/null.
+    let input = std.sys.Fs.open(src, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(dst, .Truncate)?
+    defer std.sys.Fs.close(move output)?
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(input, mut buf)? == 0 { break }
+        std.sys.Fs.write_all(output, buf.view_of())?
+    }
+}
+
+priv fn report(target: str, cmd: str, code: u8, log: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let message = std.bytes.Bytes.new()
+    message.push_str("diffhance: ignored rule preprocessor failure\ncommand: ${std.text.fmt_quoted(cmd)}\nexit code: $code\nstderr:\n")
+    let errors = std.sys.Fs.read(log)?
+    message.push_bytes(errors)
+    if errors.is_empty() || errors[errors.len() - 1] != 10 { message.push_byte(10) }
+    write_report(target, message.view_of())?
+}
+
+priv fn write_report(target: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if target == "stderr" {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    } else {
+        let fd = std.sys.Fs.open(target, .Append)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+}
+
+// Alternate two output slots. A failing rule never replaces the last good
+// input, and the last successful file can be published without copying it.
+priv fn apply_rules(target: str, base: str, commands: Vec<str>, src: str, dst: str, mut buf: std.bytes.Bytes, o: Options)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let temp = "$base-pre"
+    let log = "$base-err"
+    let stderr: std.sys.Stream = if target.is_empty() { .Null } else { .File { path: log.clone() } }
+    let current = src.clone()
+    for cmd in commands {
+        let next = if current == dst { temp.clone() } else { dst.clone() }
+        let code = filter(shell(cmd, o.comspec), current, .File { path: next.clone() }, stderr, mut buf)?
+        if code == 0 {
+            if current != src { std.sys.Fs.remove(current)? }
+            current = move next
+        } else {
+            std.sys.Fs.remove(next)?
+            if !target.is_empty() { report(target, cmd, code, log)? }
+        }
+    }
+    if !target.is_empty() { std.sys.Fs.remove(log)? }
+    if current == src {
+        copy_input(src, dst, mut buf)?
+    } else if current != dst {
+        std.sys.Fs.rename(current, dst)?
+    }
+}
+
+priv fn right_display(o: Options) -> u64 {
+    if o.git && o.args.len() >= 9 { 7 } else { 0 }
+}
+
+priv fn stage(o: Options, dir: str, side: Side, plan: (Vec<str>, bool), pending: str, mut buf: std.bytes.Bytes) -> Staged
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let left = side is .Left
+    let name = if left { "left" } else { "right" }
+    let prefix = if left { "l" } else { "r" }
+    // Ordinary comparisons use LEFT for both labels and both rule lookups.
+    let index: u64 = if o.git { if left { 1 } else { 4 } } else if left { 0 } else { 1 }
+    let rename: u64 = if left { 0 } else { right_display(o) }
+    let display = o.args[rename]
+    let src = if std.os.windows() && o.args[index] == "/dev/null" { "NUL" } else { o.args[index].clone() }
+    let label = join(prefix, stage_name(display, prefix))
+    let path = join(dir, label)
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? dir.clone()
+    let (commands, ignore) = plan
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        if commands.is_empty() {
+            copy_input(src, path, mut buf)?
+        } else if ignore {
+            let target = if !pending.is_empty() && !o.pre_errors.is_empty() { pending.clone() } else { o.pre_errors.clone() }
+            apply_rules(target, join(dir, prefix), commands, src, path, mut buf, o)?
+        } else {
+            let stderr: std.sys.Stream = if pending.is_empty() { .Inherit } else { .File { path: pending.clone() } }
+            let code = filter(shell(commands[0], o.comspec), src, .File { path: path.clone() }, stderr, mut buf)?
+            if code != 0 {
+                fail Failure { message: "preprocess $name: running ${std.text.fmt_quoted(commands[0])}: exit status $code" }
+            }
+        }
+    } catch {
+        std.sys.IoError { path: file, kind } => fail Failure { message: "preprocess $name: $file: ${kind.message().lower()}" },
+        e => fail e,
+    }
+    Staged { path, label, display: display.clone() }
+}

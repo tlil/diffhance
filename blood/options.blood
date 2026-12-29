@@ -1,0 +1,256 @@
+namespace diffhance
+
+priv const USAGE: str = r#"diffhance - preprocess each side of a diff before diffing
+
+USAGE
+  diffhance [flags] LEFT RIGHT
+  diffhance [flags] git [GIT-DIFF-ARGS...]
+  diffhance --git [flags] PATH OLD-FILE OLD-HEX OLD-MODE NEW-FILE NEW-HEX NEW-MODE [RENAME-TO RENAME-MODE]
+
+GIT SHORTHAND
+  "diffhance [flags] git ..." runs "git diff ..." with GIT_EXTERNAL_DIFF set to
+  this binary in --git mode, forwarding any flags given before "git".
+
+FLAGS
+  -p, --pre CMD            Shell pipeline applied to BOTH sides (file streamed on stdin)
+      --pre-left CMD       Shell pipeline applied to LEFT side only
+      --pre-right CMD      Shell pipeline applied to RIGHT side only
+  -r, --rule GLOB:CMD      Apply CMD when the file's basename matches GLOB (repeatable).
+                           Matching rules are chained in order. Ignored when --pre/--pre-* is set.
+      --pre-errors TARGET  Report ignored rule preprocessor failures to "stderr" or PATH.
+                           Default: silent.
+  -c, --config PATH        Read rules from PATH, one GLOB:CMD per line. Blank lines and
+                           lines starting with # are ignored. May be repeated.
+                           Existing default configs are also loaded from the platform's
+                           config directories as diffhance/rules.
+  -d, --diff CMD           Diff backend (default: "diff -u"). Receives preprocessed
+                           LEFT and RIGHT as arguments. Bare "hunk" invokes
+                           "hunk difftool -- LEFT RIGHT PATH" with the display path.
+      --git                Treat positional args as git's external-diff invocation:
+                           PATH OLD-FILE OLD-HEX OLD-MODE NEW-FILE NEW-HEX NEW-MODE ...
+      --print              Skip diffing. Print "LEFT-PATH\tRIGHT-PATH" of the
+                           preprocessed files (kept on disk) for downstream tools.
+      --print-rules        Print resolved rules, one per line, then exit.
+      --print-config-dirs  Print default config file locations checked, one per line, then exit.
+      --no-color           Do not auto-add color flags to the default diff backend.
+      --sequential         Finish left preprocessing before starting the right side.
+      --version            Print the release name and exit.
+  -h, --help               Show this help and exit.
+
+EXAMPLES
+  # Diff two JSON files after running jq on both
+  diffhance --pre 'jq .' old.json new.json
+
+  # Use delta as the renderer
+  diffhance --pre 'jq .' -d delta old.json new.json
+
+  # Review the preprocessed pair in Hunk
+  diffhance --pre 'jq .' -d hunk old.json new.json
+
+  # Per-extension rules
+  diffhance -r '*.json:jq .' -r '*.xml:xmllint --format -' a/ b/   # (per file)
+
+  # Rules from a config file
+  diffhance --config .diffhance-rules a.json b.json
+
+  # Inspect resolved rules in application order
+  diffhance --print-rules
+
+  # Inspect default config file locations
+  diffhance --print-config-dirs
+
+  # Pipe two preprocessed files into your own pipeline
+  read L R < <(diffhance --print --pre 'jq .' a.json b.json); diff -u "$L" "$R"
+
+  # Use as a git external diff
+  GIT_EXTERNAL_DIFF='diffhance --git --rule "*.json:jq ." -d "diff -u"' \
+      git diff HEAD~1 HEAD
+
+  # Same, via the git shorthand (flags before "git" are forwarded)
+  diffhance -r '*.json:jq .' git HEAD~1 HEAD
+
+EXIT STATUS
+  Mirrors the diff backend (0 = identical, 1 = differ, >1 = error)."#
+
+priv struct Options {
+    pre: str = "",
+    pre_left: str = "",
+    pre_right: str = "",
+    diff: str = "",
+    rules: Vec<str> = [],
+    git: bool = false,
+    print_paths: bool = false,
+    print_rules: bool = false,
+    print_config_dirs: bool = false,
+    version: bool = false,
+    no_color: bool = false,
+    sequential: bool = false,
+    comspec: str = "cmd",
+    pre_errors: str = "",
+    args: Vec<str> = [],
+}
+
+priv fn config_paths() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.macos() {
+        if !home.is_empty() {
+            paths.push(std.path.normalize("$home/Library/Application Support/diffhance/rules"))
+            paths.push(std.path.normalize("$home/.config/diffhance/rules"))
+        }
+        paths.push("/Library/Application Support/diffhance/rules")
+    } else if std.os.windows() {
+        for key in ["AppData", "ProgramData"] {
+            let dir = std.sys.Env.var(key) ?? ""
+            if !dir.is_empty() { paths.push(std.path.join_in(.Windows, dir, "diffhance\\rules")) }
+        }
+    } else {
+        let user = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if user.starts_with("/") {
+            paths.push(std.path.normalize("$user/diffhance/rules"))
+        } else if user.is_empty() && !home.is_empty() {
+            paths.push(std.path.normalize("$home/.config/diffhance/rules"))
+        }
+        let dirs = std.sys.Env.var("XDG_CONFIG_DIRS") ?? ""
+        if dirs.is_empty() { dirs = "/etc/xdg" }
+        for dir in dirs.split_views(":") {
+            if !dir.is_empty() { paths.push(std.path.normalize("$dir/diffhance/rules")) }
+        }
+    }
+    paths
+}
+
+priv fn usage_error(message: str) -> std.sys.IoError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("diffhance: $message\n")
+    std.sys.Stdio.eprintln(USAGE)
+    std.sys.io(.Invalid, "")
+}
+
+priv fn trim_rule(line: str) -> view str {
+    let start: u64 = 0
+    let end = line.len()
+    while start < end {
+        let ch = std.text.decode_char(line, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let last = line.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(line, last).c) { break }
+        end = last
+    }
+    line[start..end]
+}
+
+priv fn load_rules(mut rules: Vec<str>, path: str, optional: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if optional && kind == .NotFound { return }
+            let op = if kind == .IsDir { "read" } else { "open" }
+            fail usage_error("read config ${std.text.fmt_quoted(path)}: $op $path: ${kind.message().lower()}")
+        }
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.lines_views() {
+        let rule = trim_rule(line)
+        if !rule.is_empty() && !rule.starts_with("#") { rules.push(rule.to_owned()) }
+    }
+}
+
+priv fn value_flag(a: str) -> bool {
+    match a {
+        "-p" | "--pre" | "--pre-left" | "--pre-right" | "--pre-errors"
+        | "-d" | "--diff" | "-r" | "--rule" | "-c" | "--config" => true,
+        _ => false,
+    }
+}
+
+priv fn parse(args: Vec<str>) -> Option<Options>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = Options {}
+    if std.os.windows() { o.comspec = std.sys.Env.var_non_empty("ComSpec") ?? "cmd" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        match a {
+            "--" => {
+                for j in i..args.len() { o.args.push(args[j].clone()) }
+                break
+            },
+            "-h" | "--help" => {
+                std.sys.Stdio.write_out(USAGE)?
+                std.sys.Stdio.write_out("\n")?
+                return .None
+            },
+            "--git" => o.git = true,
+            "--print" => o.print_paths = true,
+            "--print-rules" => o.print_rules = true,
+            "--print-config-dirs" => o.print_config_dirs = true,
+            "--version" => o.version = true,
+            "--no-color" => o.no_color = true,
+            "--sequential" => o.sequential = true,
+            _ => {
+                if !a.starts_with("-") || a == "-" {
+                    o.args.push(a.clone())
+                    continue
+                }
+                // Long flags take =VALUE; short flags take the entire suffix.
+                let long = a.starts_with("--")
+                let end = if long { a.find("=") ?? a.len() } else { 2 }
+                if !a.is_char_boundary(end) || !value_flag(a[0..end]) {
+                    fail usage_error("unknown flag ${std.text.fmt_quoted(a)}")
+                }
+                let value = if end == a.len() {
+                    if i == args.len() { fail usage_error("flag $a requires a value") }
+                    i += 1
+                    args[i - 1].clone()
+                } else {
+                    let start = if long { end + 1 } else { end }
+                    a[start..a.len()].clone()
+                }
+                match a[0..end] {
+                    "-p" | "--pre" => o.pre = value,
+                    "--pre-left" => o.pre_left = value,
+                    "--pre-right" => o.pre_right = value,
+                    "--pre-errors" => o.pre_errors = value,
+                    "-d" | "--diff" => o.diff = value,
+                    "-r" | "--rule" => o.rules.push(move value),
+                    _ => load_rules(mut o.rules, value, false)?,
+                }
+            },
+        }
+    }
+    if o.diff.is_empty() { o.diff = "diff -u" }
+    if !o.print_config_dirs && !o.version {
+        for path in config_paths() { load_rules(mut o.rules, path, true)? }
+    }
+    .Some(o)
+}
+
+priv fn basename(path: str) -> view str {
+    if path.is_empty() { return "." }
+    let end = path.len()
+    let flavor = std.path.host_flavor()
+    while end > 0 && std.path.is_sep_in(flavor, path.byte(end - 1)) { end -= 1 }
+    if end == 0 { return if std.os.windows() { "\\" } else { "/" } }
+    let start = end
+    while start > 0 && !std.path.is_sep_in(flavor, path.byte(start - 1)) { start -= 1 }
+    path[start..end]
+}
+
+priv fn pick_pre(o: Options, display: str, left: bool) -> (Vec<str>, bool) {
+    if left && !o.pre_left.is_empty() { return ([o.pre_left.clone()], false) }
+    if !left && !o.pre_right.is_empty() { return ([o.pre_right.clone()], false) }
+    if !o.pre.is_empty() { return ([o.pre.clone()], false) }
+    let chain: Vec<str> = []
+    let base = basename(display)
+    for rule in o.rules {
+        let colon = rule.find(":") ?? continue
+        if glob_matches(rule[0..colon], base) {
+            chain.push(rule[colon + 1..rule.len()].clone())
+        }
+    }
+    (chain, true)
+}

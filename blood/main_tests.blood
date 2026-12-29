@@ -1,0 +1,29 @@
+namespace diffhance
+
+test "staged names stay below their side directory" {
+    provide { std.sys.MemFs } {
+        assert stage_name("", "l") == "l"
+        assert stage_name("/", "r") == "r"
+        assert stage_name("..", "r") == "r"
+        assert stage_name("../outside/config.json", "l") == "config.json"
+        assert stage_name("dir/../src/config.json", "r") == join("src", "config.json")
+    }
+}
+
+test "git shorthand respects separate flag values, terminator and final diff backend" {
+    assert shorthand(["-p", "git", "--", "git"]).is_none()
+    assert shorthand(["a", "git"]).is_none()
+    assert shorthand(["--pre-errors", "git", "--diff=hunk", "git"]) == .Some((3, true))
+    assert shorthand(["-dhunk", "-d", "diff", "git"]) == .Some((3, false))
+    assert shorthand(["--pre", "-dhunk", "git"]) == .Some((2, false))
+    assert shorthand(["-d", "HUNK.exe difftool --theme dark", "git"]) == .Some((2, true))
+    assert shorthand(["-d", "hunk patch", "git"]) == .Some((2, false))
+}
+
+test "user-provided color, labels and option terminator survive diff command construction" {
+    let l = Staged { path: "left", label: "l/a", display: "a" }
+    let r = Staged { path: "right", label: "r/a", display: "a" }
+    for line in ["diff --color=never --", "diff --no-color --label=old --label new", "custom"] {
+        assert diff_line(line, std.text.split_whitespace(line), true, l, r) == "$line ${quote(l.path)} ${quote(r.path)}"
+    }
+}

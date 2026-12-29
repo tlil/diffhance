@@ -1,0 +1,78 @@
+namespace diffhance
+
+// Like filepath.Match, a class accepts escaped endpoints and ^ negation.
+// Malformed patterns are ignored, not treated as literal filenames.
+priv fn class_char(pattern: str, mut pos: u64) -> Option<u32> {
+    if pos == pattern.len() || pattern.byte(pos) == ']' || pattern.byte(pos) == '-' {
+        return .None
+    }
+    if pattern.byte(pos) == '\\' && !std.os.windows() {
+        pos += 1
+        if pos == pattern.len() { return .None }
+    }
+    let ch = std.text.decode_char(pattern, pos)
+    pos += ch.len
+    .Some(ch.c)
+}
+
+priv fn matches_class(pattern: str, mut pos: u64, ch: u32) -> Option<bool> {
+    let negate = pos < pattern.len() && pattern.byte(pos) == '^'
+    if negate { pos += 1 }
+    let found = false
+    loop {
+        let lo = class_char(pattern, mut pos)?
+        let hi = if pos < pattern.len() && pattern.byte(pos) == '-' {
+            pos += 1
+            class_char(pattern, mut pos)?
+        } else { lo }
+        if lo <= ch && ch <= hi { found = true }
+        if pos < pattern.len() && pattern.byte(pos) == ']' {
+            pos += 1
+            return .Some(found != negate)
+        }
+    }
+}
+
+// The input is a basename. Retry only the most recent star, advancing by
+// whole characters so '?' and ranges also work on non-ASCII filenames.
+priv fn glob_matches(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let after_star: u64 = 0
+    let retry: u64 = 0
+    while n < name.len() {
+        let ch = std.text.decode_char(name, n)
+        let matched = false
+        if p < pattern.len() {
+            let token = std.text.decode_char(pattern, p)
+            p += token.len
+            if token.c == '*' {
+                after_star = p
+                retry = n
+                continue
+            } else if token.c == '?' {
+                matched = !std.path.is_sep_in(std.path.host_flavor(), name.byte(n))
+            } else if token.c == '[' {
+                let .Some(ok) = matches_class(pattern, mut p, ch.c) else { return false }
+                matched = ok
+            } else if token.c == '\\' && !std.os.windows() {
+                if p == pattern.len() { return false }
+                let escaped = std.text.decode_char(pattern, p)
+                p += escaped.len
+                matched = escaped.c == ch.c
+            } else {
+                matched = token.c == ch.c
+            }
+        }
+        if matched {
+            n += ch.len
+        } else {
+            if after_star == 0 || std.path.is_sep_in(std.path.host_flavor(), name.byte(retry)) { return false }
+            retry += std.text.decode_char(name, retry).len
+            n = retry
+            p = after_star
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}

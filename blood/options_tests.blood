@@ -1,0 +1,64 @@
+namespace diffhance
+
+test "basename globs handle Unicode ranges, escapes and star backtracking" {
+    assert glob_matches("a**b*bc[α-ω]?.json", "abbbcβ猫.json")
+    assert glob_matches("[^0-9]", "é")
+    assert !glob_matches("[^0-9]", "2")
+    assert !glob_matches("[a-]", "a")
+    assert !glob_matches("*[", "file")
+    if !std.os.windows() {
+        assert glob_matches(r"\*[\-\]]", "*]")
+        assert !glob_matches("a\\", "a")
+    }
+}
+
+test "rules chain in place before defaults; only an explicit side is strict" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("AppData", "/user")
+        let defaults = config_paths()
+        std.sys.Fs.make_dir_all(std.path.parent(defaults[0])?)?
+        std.sys.write_text(defaults[0], "*:default\n")?
+        std.sys.write_text("/rules", "  # comment\r\n\n　*.txt:two:args　\nmalformed\n[bad:skip\n")?
+        let o = parse(["-r*:one", "--config=/rules", "-r", "?*.txt:three", "--pre-left=left", "--", "-p", "-"])? ?? Options {}
+        assert o.args == ["-p", "-"]
+        let (left, ignore_left) = pick_pre(o, "dir/a.txt", true)
+        let (right, ignore_right) = pick_pre(o, "dir/a.txt", false)
+        assert left == ["left"] && !ignore_left
+        assert right == ["one", "two:args", "three", "default"] && ignore_right
+    }
+}
+
+test "explicit missing configs fail even with version and usage goes only to stderr" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert (try parse(["--version", "-c/missing"])).is_err()
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("diffhance: read config \"/missing\": open /missing: no such file or directory\n\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parse(["--help"])?.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.starts_with("diffhance - preprocess")
+        assert err.ends_with(help)
+    }
+}
+
+test "unknown non-ASCII short flags report a diagnostic without splitting a scalar" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert (try parse(["-é"])).is_err()
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("diffhance: unknown flag \"-é\"\n")
+    }
+}
+
+test "values can look like flags and side overrides win over shared commands" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null } {
+        let o = parse(["a", "-pfoo", "--pre-right", "--help", "--diff=", "b"])? ?? Options {}
+        assert o.diff == "diff -u"
+        assert o.args == ["a", "b"]
+        let (left, ignore_left) = pick_pre(o, "a", true)
+        let (right, ignore_right) = pick_pre(o, "b", false)
+        assert left == ["foo"] && !ignore_left
+        assert right == ["--help"] && !ignore_right
+    }
+}

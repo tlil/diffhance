@@ -1,0 +1,77 @@
+namespace diffhance
+
+priv fn program(words: Vec<str>) -> str {
+    if words.is_empty() { return "" }
+    std.path.file_name_in(std.path.host_flavor(), words[0]) ?? ""
+}
+
+priv fn is_hunk(words: Vec<str>) -> bool {
+    let name = std.text.ascii_lower_str(program(words))
+    (name == "hunk" || name == "hunk.exe") && (words.len() == 1 || words[1] == "difftool")
+}
+
+priv fn diff_line(backend: str, words: Vec<str>, color: bool, left: Staged, right: Staged) -> str {
+    let line = backend.clone()
+    let hunk = is_hunk(words)
+    if hunk {
+        if words.len() == 1 { line.push(" difftool") }
+        if !words.contains("--") { line.push(" --") }
+    } else if program(words) == "diff" {
+        let add_color = color
+        let labels = true
+        for w in words {
+            if w.starts_with("--color") || w == "--no-color" { add_color = false }
+            if w == "--" || w == "--label" || w.starts_with("--label=") { labels = false }
+        }
+        if add_color { line.push(" --color=always") }
+        if labels { line.push(" --label ${quote(left.label)} --label ${quote(right.label)}") }
+    }
+    line.push(" ${quote(left.path)} ${quote(right.path)}")
+    if hunk { line.push(" ${quote(right.display)}") }
+    move line
+}
+
+// Hunk's exit 1 is an application error. Compare staged bytes independently.
+priv fn equal_files(left: str, right: str, mut buf: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = std.sys.Fs.open(left, .Read)?
+    defer std.sys.Fs.close_quiet(move l)
+    let r = std.sys.Fs.open(right, .Read)?
+    defer std.sys.Fs.close_quiet(move r)
+    let size = std.sys.Fs.size(l)?
+    if size != std.sys.Fs.size(r)? { return false }
+    let other = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < size {
+        let n = std.num.min(size - offset, CHUNK)
+        buf.clear()
+        other.clear()
+        if std.sys.Fs.read_at(l, offset, n, mut buf)? != n || std.sys.Fs.read_at(r, offset, n, mut other)? != n {
+            fail std.sys.io(.UnexpectedEof, left)
+        }
+        if std.bytes.cmp(buf.view_of(), other.view_of()) != .Equal { return false }
+        offset += n
+    }
+    true
+}
+
+priv fn run_diff(o: Options, dir: str, left: Staged, right: Staged, mut buf: std.bytes.Bytes) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let words = std.text.split_whitespace(o.diff)
+    if program(words) == "delta" {
+        // Preserve the producer's status while bounding memory for large patches.
+        let patch = join(dir, "patch")
+        let line = diff_line("diff -u", ["diff", "-u"], false, left, right)
+        let code = run_command(shell(line, o.comspec), .File { path: patch.clone() })?
+        let render = filter(shell(o.diff, o.comspec), patch, .Inherit, .Inherit, mut buf)?
+        return if render != 0 { render } else { code }
+    }
+    let hunk = is_hunk(words)
+    let differs = hunk && !equal_files(left.path, right.path, mut buf)?
+    let color = !o.no_color && std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    let line = diff_line(o.diff, words, color, left, right)
+    let code = run_command(shell(line, o.comspec), .Inherit)?
+    if hunk && code == 1 { return 2 }
+    if differs && code == 0 { return 1 }
+    code
+}

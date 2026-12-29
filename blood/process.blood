@@ -1,0 +1,117 @@
+namespace diffhance
+
+priv fn posix_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn quote(s: str) -> str {
+    if std.os.target() is .Windows {
+        let escaped = s.replace("%", "%%").replace("\"", "\"\"")
+        return "\"$escaped\""
+    }
+    posix_quote(s)
+}
+
+priv fn shell(line: str, comspec: str) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        return std.sys.Command.win_shell(comspec, line)
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, line)
+    move cmd
+}
+
+priv fn status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(_) => 255,
+        .Unknown => 2,
+    }
+}
+
+// Keep stdin and the controlling terminal for git, Hunk and interactive backends.
+priv fn run_command(cmd: std.sys.Command, stdout: std.sys.Stream) -> u8
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: stdout.clone(), stderr: .Inherit,
+        own_group: false, reset_sigpipe: true,
+    })?
+    status(std.sys.IoChild.close_exit(move child)?)
+}
+
+// Feed bytes, never text. Stop reading when a filter such as head exits early.
+priv fn feed(fd: std.os.Fd, mut child: std.sys.IoChild, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { return }
+        try { child.write_all(buf.view_of())? } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => return,
+            e => fail e,
+        }
+    }
+}
+
+priv fn filter(cmd: std.sys.Command, src: str, stdout: std.sys.Stream, stderr: std.sys.Stream, mut buf: std.bytes.Bytes) -> u8
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(src, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: stdout.clone(), stderr: stderr.clone(),
+        own_group: false, reset_sigpipe: true,
+    })?
+    try { feed(fd, mut child, mut buf)? } catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        },
+    }
+    status(std.sys.IoChild.close_exit(move child)?)
+}
+
+// Scan without interpreting configs or other flags: git must run first, and
+// only the eventual external diff invocation should evaluate those flags.
+priv fn shorthand(args: Vec<str>) -> Option<(u64, bool)> {
+    let i: u64 = 0
+    let hunk = false
+    while i < args.len() {
+        let a = args[i]
+        if a == "git" { return .Some((i, hunk)) }
+        if a == "--" || a == "-" || !a.starts_with("-") { break }
+        if value_flag(a) {
+            i += 1
+            if i < args.len() && (a == "--diff" || a == "-d") {
+                hunk = is_hunk(std.text.split_whitespace(args[i]))
+            }
+        } else if a.starts_with("--diff=") {
+            hunk = is_hunk(std.text.split_whitespace(a[7..]))
+        } else if a.starts_with("-d") {
+            hunk = is_hunk(std.text.split_whitespace(a[2..]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn git_diff(args: Vec<str>, index: u64, hunk: bool) -> u8
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let external = posix_quote(std.sys.Process.self_path()?)
+    external.push(" --git")
+    for i in 0..index {
+        external.push(" ")
+        external.push(posix_quote(args[i]))
+    }
+    let cmd = std.sys.command("git")
+    if hunk { std.sys.arg(mut cmd, "--no-pager") }
+    std.sys.arg(mut cmd, "diff")
+    for i in (index + 1)..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "GIT_EXTERNAL_DIFF" { env.push("$key=$value") }
+    }
+    env.push("GIT_EXTERNAL_DIFF=$external")
+    cmd.env = .Some(move env)
+    run_command(cmd, .Inherit)?
+}

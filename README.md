@@ -1,6 +1,6 @@
 # diffhance
 
-A tiny, cross-platform Go utility that preprocesses each side of a diff
+A tiny, cross-platform utility that preprocesses each side of a diff
 before diffing — so a noisy single-line JSON diff becomes a clean,
 field-by-field diff, an unformatted XML diff becomes a structural diff,
 and so on.
@@ -17,8 +17,37 @@ go install github.com/tlil/diffhance@latest
 go build -o diffhance .
 ```
 
-No runtime dependencies. Pure Go stdlib. Works on macOS, Linux, and Windows
-(`cmd /C` is used as the shell on Windows, `/bin/sh -c` everywhere else).
+The release binaries use only the Go standard library. They work on macOS,
+Linux, and Windows (`cmd /C` on Windows, `/bin/sh -c` elsewhere).
+
+### Blood build
+
+`blood/` is a standalone implementation of the same CLI. It needs
+[Blood 0.0.25](https://github.com/anomalyco/blood) to build, not Go.
+The compiler is pre-alpha; use the Go builds for the full release platform matrix.
+
+```sh
+(cd blood && blood build --release -o ../diffhance)
+./diffhance --help
+```
+
+### Compare the implementations
+
+From the repo root on macOS or Linux, with Python 3, Git and standard shell tools:
+
+```sh
+mkdir -p dist
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/diffhance-go .
+(cd blood && blood test && blood check && blood lint && blood build --release -o ../dist/diffhance-blood)
+python3 parity_test.py dist/diffhance-go
+python3 parity_test.py dist/diffhance-blood
+python3 bench.py dist/diffhance-go dist/diffhance-blood --sequential dist/diffhance-blood
+```
+
+The benchmark uses temporary fixtures and checks exit codes and matching stdout.
+It rotates executable order and reports median wall and child CPU times across
+31 runs after three warmups per case. Times include process startup, staging,
+shells and external tools. The JSON case runs only when `jq` is on `PATH`.
 
 ## Quick start
 
@@ -177,6 +206,11 @@ Default locations:
 | Windows | `%AppData%\diffhance\rules`, `%ProgramData%\diffhance\rules` |
 
 ## How preprocessing works
+
+The Blood build runs left and right preprocessing concurrently when both
+sides have commands. Each side still runs its rules in order. Diagnostics
+are reported left first. Use `--sequential` (Blood only) when commands
+share state or the right command must not run if the left fails.
 
 Each side is streamed through the preprocessor as
 `sh -c "<CMD>"` (or `cmd /C` on Windows) with the source file on

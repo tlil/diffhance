@@ -1,0 +1,122 @@
+namespace diffhance
+
+priv struct Failure { message: str }
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed("diffhance")
+    for i in 0..64u64 {
+        let path = join(base, "diffhance-$pid-$nonce-$i")
+        try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            e => fail e,
+        }
+        return move path
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv fn cleanup(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    // Report cleanup errors without masking the backend status.
+    try { std.sys.Fs.remove_tree(dir)? } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("diffhance: remove $path: ${kind.message()}"),
+    }
+}
+
+priv fn compare(o: Options) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let n = o.args.len()
+    if o.git && n < 7 { fail Failure { message: "--git expects at least 7 positional args, got $n" } }
+    if !o.git && n != 2 { fail Failure { message: "expected exactly 2 positional args (LEFT RIGHT), got $n" } }
+    if !o.pre_errors.is_empty() && o.pre_errors != "stderr" {
+        let log = std.sys.Fs.open(o.pre_errors, .Truncate) catch {
+            std.sys.IoError { kind, path } => fail Failure {
+                message: "open preprocessor error log ${std.text.fmt_quoted(o.pre_errors)}: open $path: ${kind.message().lower()}",
+            },
+        }
+        std.sys.Fs.close(move log)?
+    }
+    let dir = temp_dir()?
+    if !o.print_paths {
+        defer cleanup(dir)
+        return staged_diff(o, dir)?
+    }
+    errdefer cleanup(dir)
+    staged_diff(o, dir)?
+}
+
+priv fn staged_diff(o: Options, dir: str) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let l = pick_pre(o, o.args[0], true)
+    let r = pick_pre(o, o.args[right_display(o)], false)
+    let (left, right) = if o.sequential || l.0.is_empty() || r.0.is_empty() {
+        let first = stage(o, dir, .Left, l, "", mut buf)?
+        let second = stage(o, dir, .Right, r, "", mut buf)?
+        (first, second)
+    } else {
+        // Join both before cleanup, and always give the left failure priority.
+        let pending = join(dir, "right-errors")
+        let (first, second) = scope {
+            let worker = fork {
+                let scratch = std.bytes.Bytes.with_capacity(CHUNK)
+                try stage(o, dir, .Right, r, pending, mut scratch)
+            }
+            let result = try stage(o, dir, .Left, l, "", mut buf)
+            (result, std.tasks.Task.join_ok(move worker))
+        }
+        let a = first?
+        if std.sys.Fs.exists(pending)? {
+            let target = if r.1 { o.pre_errors.clone() } else { "stderr" }
+            write_report(target, std.sys.Fs.read(pending)?)?
+            std.sys.Fs.remove(pending)?
+        }
+        (a, second?)
+    }
+    if o.print_paths {
+        std.sys.Stdio.write_out("${left.path}\t${right.path}\n")?
+        return 0
+    }
+    let code = run_diff(o, dir, left, right, mut buf)?
+    if o.git && code == 1 { 0 } else { code }
+}
+
+priv fn print_lines(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !lines.is_empty() {
+        let text = std.text.join(lines, "\n")
+        text.push("\n")
+        std.sys.Stdio.write_out(text)?
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if shorthand(args) is .Some(pair) { return git_diff(args, pair.0, pair.1)? }
+    let parsed = try { parse(args)? } catch { std.sys.IoError { .. } => return 2 }
+    let .Some(o) = move parsed else { return 0 }
+    if o.version {
+        std.sys.Stdio.write_out("dev\n")?
+    } else if o.print_config_dirs {
+        print_lines(config_paths())?
+    } else if o.print_rules {
+        print_lines(o.rules)?
+    } else {
+        return compare(o)?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("diffhance: $message")
+                2
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("diffhance: $path: ${kind.message()}")
+                2
+            },
+        }
+    }
+}
