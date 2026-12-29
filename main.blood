@@ -1,5 +1,7 @@
 namespace diffhance
 
+priv const RELEASE_NAME: str = "dev"
+
 priv struct Failure { message: str }
 
 priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
@@ -95,7 +97,7 @@ priv fn run(args: Vec<str>) -> u8
     let parsed = try { parse(args)? } catch { std.sys.IoError { .. } => return 2 }
     let .Some(o) = move parsed else { return 0 }
     if o.version {
-        std.sys.Stdio.write_out("dev\n")?
+        std.sys.Stdio.write_out("$RELEASE_NAME\n")?
     } else if o.print_config_dirs {
         print_lines(config_paths())?
     } else if o.print_rules {

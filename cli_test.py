@@ -1,6 +1,7 @@
-"""Run against either implementation: python3 parity_test.py /path/to/diffhance"""
+"""POSIX integration tests: python3 cli_test.py /path/to/diffhance"""
 import os
 import pty
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,7 @@ class Diffhance(unittest.TestCase):
         paths = [path / 'diffhance/rules' for path in dirs]
         paths[0].mkdir(parents=True)  # Not readable as a config file.
         self.assertEqual(self.cli('--print-config-dirs').splitlines(), list(map(str, paths)))
-        self.assertTrue(self.cli('--version').strip())
+        self.assertEqual(self.cli('--version'), 'dev\n')
         self.cli('--print-rules', code=2, error='diffhance: read config ')
         paths[0].rmdir()
         paths[0].write_text('?[0-9].txt:tr d e\n')
@@ -145,6 +146,32 @@ class Diffhance(unittest.TestCase):
         out = self.cli('-d', 'diff -u --label=before --label after', 'a', 'b', code=1)
         self.assertTrue(out.startswith('--- before\n+++ after\n'))
         self.assertEqual(self.cli('a', 'a'), '')
+
+    def test_parallel_filters_overlap_and_report_in_order(self):
+        # Neither command can finish before its peer has started. Bound the
+        # wait so a sequential regression fails without leaving children alive.
+        def handshake(own, peer):
+            return (f'echo {own} >&2; touch {own}; i=0; '
+                    f'while [ ! -f {peer} ]; do i=$((i+1)); '
+                    '[ "$i" -lt 100 ] || exit 3; sleep 0.02; done; cat')
+
+        out = self.cli('--pre-left', handshake('left', 'right'),
+                       '--pre-right', handshake('right', 'left'),
+                       '-dcat', 'a', 'b', error='left\nright\n')
+        self.assertEqual(out, 'old\nnew\n')
+
+    def test_left_failure_wins_and_sequential_skips_right(self):
+        flags = ['--pre-left=exit 7', '--pre-right=touch ran; exit 8', 'a', 'b']
+        message = 'diffhance: preprocess left: running "exit 7": exit status 7'
+        self.cli('--sequential', *flags, code=2, error=message)
+        self.assertFalse((self.cwd / 'ran').exists())
+        self.cli(*flags, code=2, error=message)
+        self.assertTrue((self.cwd / 'ran').exists())
+
+    def test_git_shorthand_forwards_sequential_flag_and_status(self):
+        self.backend('git', 'echo "$GIT_EXTERNAL_DIFF"; exit 17')
+        out = self.cli('--sequential', '-p', "sed 's/a/b/'", 'git', '--staged', code=17)
+        self.assertEqual(shlex.split(out)[1:], ['--git', '--sequential', '-p', "sed 's/a/b/'"])
 
     def test_rule_logs_are_ordered_by_side(self):
         log = self.cwd / 'errors'

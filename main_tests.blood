@@ -20,6 +20,22 @@ test "git shorthand respects separate flag values, terminator and final diff bac
     assert shorthand(["-d", "hunk patch", "git"]) == .Some((2, false))
 }
 
+test "shell quoting protects empty arguments, quotes and Windows percent expansion" {
+    assert posix_quote("") == "''"
+    assert posix_quote("a'b") == "'a'\\''b'"
+    assert windows_quote("a\"b%PATH%") == "\"a\"\"b%%PATH%%\""
+}
+
+test "Hunk receives the original display name after its option terminator" {
+    let l = Staged { path: "old", label: "l/a", display: "a" }
+    for display in ["-option", "../dir/file", "it's a file"] {
+        let r = Staged { path: "new", label: "r/a", display: display.clone() }
+        let args = "${quote(l.path)} ${quote(r.path)} ${quote(display)}"
+        let line = "hunk difftool --theme dark"
+        assert diff_line(line, std.text.split_whitespace(line), false, l, r) == "$line -- $args"
+    }
+}
+
 test "user-provided color, labels and option terminator survive diff command construction" {
     let l = Staged { path: "left", label: "l/a", display: "a" }
     let r = Staged { path: "right", label: "r/a", display: "a" }

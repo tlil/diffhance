@@ -1,84 +1,78 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-setup_started=$SECONDS
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
+version=$(awk -F '"' '/^[[:space:]]*toolchain:/ {print $2}' package.blood)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid toolchain pin' >&2; exit 1; }
 
-requested_go_version="$(awk '$1 == "go" { print $2; exit }' go.mod)"
-if [[ ! "$requested_go_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-	printf 'Unsupported Go version in go.mod: %s\n' "$requested_go_version" >&2
-	exit 1
-fi
-if [[ "$requested_go_version" != *.*.* ]]; then
-	go_version="${requested_go_version}.0"
-else
-	go_version="$requested_go_version"
-fi
-
-case "$(uname -m)" in
-	x86_64) go_arch=amd64 ;;
-	aarch64 | arm64) go_arch=arm64 ;;
-	*)
-		printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2
-		exit 1
-		;;
+# Keep the release digests pinned alongside the supported host list. Windows
+# ARM64 builds use the x64 host compiler and the ARM64 MSVC libraries.
+case "$version:$(uname -sm)" in
+    '0.0.25:Linux x86_64')
+        host=linux-x86_64
+        sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+    '0.0.25:Linux aarch64'|'0.0.25:Linux arm64')
+        host=linux-arm64
+        sha=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+    '0.0.25:Darwin arm64')
+        host=macos-arm64
+        sha=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+    0.0.25:MINGW*' x86_64')
+        host=windows-x86_64
+        sha=5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914 ;;
+    *) echo "No pinned Blood $version archive for $(uname -sm)" >&2; exit 1 ;;
 esac
 
-toolchain_root="$HOME/.local/share/diffhance"
-install_dir="$toolchain_root/toolchains/go${go_version}"
-current_link="$toolchain_root/go"
+root="$HOME/.local/share/diffhance/toolchains"
+install="$root/blood-$version-$host"
+archive="blood-$version-$host.tar.gz"
+compiler=blood
+if [[ $host == windows-* ]]; then
+    archive="blood-$version-$host.zip"
+    compiler=bin/blood.exe
+fi
 
-if ! { [ -x "$install_dir/bin/go" ] && "$install_dir/bin/go" version | grep -Fq "go${go_version} "; }; then
-	step_started=$SECONDS
-	printf '[setup] Installing Go %s for linux/%s...\n' "$go_version" "$go_arch"
+verified() {
+    [[ -f $1 ]] || return 1
+    if command -v sha256sum >/dev/null; then
+        printf '%s  %s\n' "$sha" "$1" | sha256sum -c - >/dev/null
+    else
+        printf '%s  %s\n' "$sha" "$1" | shasum -a 256 -c - >/dev/null
+    fi
+}
 
-	archive_name="go${go_version}.linux-${go_arch}.tar.gz"
-	download_url="https://dl.google.com/go/${archive_name}"
-	cache_dir="$HOME/.cache/amp/downloads"
-	archive="$cache_dir/$archive_name"
-	mkdir -p "$cache_dir" "$toolchain_root/toolchains"
+if [[ ! -x $install/$compiler ]]; then
+    cache="$HOME/.cache/amp/downloads"
+    mkdir -p "$root" "$cache"
+    stage=$(mktemp -d "$root/.blood.XXXXXX")
+    trap 'rm -rf -- "$stage"; rm -f -- "$cache/$archive.tmp.$$"' EXIT
+    if ! verified "$cache/$archive"; then
+        url="https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+        curl -fsSL --retry 3 -o "$cache/$archive.tmp.$$" "$url"
+        verified "$cache/$archive.tmp.$$" || { echo 'Blood checksum mismatch' >&2; exit 1; }
+        mv "$cache/$archive.tmp.$$" "$cache/$archive"
+    fi
+    if [[ $host == windows-* ]]; then
+        7z x -y "-o$stage" "$cache/$archive" >/dev/null
+    else
+        tar -xzf "$cache/$archive" -C "$stage"
+    fi
+    "$stage/$compiler" --version | grep -F "blood $version "
+    mv "$stage" "$install"
+fi
+"$install/$compiler" --version | grep -F "blood $version "
 
-	expected_checksum="$(curl -fsSL --retry 3 "${download_url}.sha256")"
-	if [ ! -f "$archive" ] || ! printf '%s  %s\n' "$expected_checksum" "$archive" | sha256sum --check --status; then
-		temporary_archive="${archive}.tmp.$$"
-		trap 'rm -f -- "${temporary_archive:-}"; rm -rf -- "${temporary_dir:-}"' EXIT
-		curl -fsSL --retry 3 --output "$temporary_archive" "$download_url"
-		printf '%s  %s\n' "$expected_checksum" "$temporary_archive" | sha256sum --check --status
-		mv -- "$temporary_archive" "$archive"
-	fi
-
-	temporary_dir="$(mktemp -d "$toolchain_root/toolchains/.go${go_version}.XXXXXX")"
-	tar -xzf "$archive" -C "$temporary_dir"
-	rm -rf -- "$install_dir"
-	mv -- "$temporary_dir/go" "$install_dir"
-	rmdir -- "$temporary_dir"
-	temporary_dir=
-	trap - EXIT
-	printf '[setup] Go installation finished in %ss.\n' "$((SECONDS - step_started))"
+bin=$(dirname "$install/$compiler")
+if [[ -n ${GITHUB_PATH:-} ]]; then
+    if [[ $host == windows-* ]]; then
+        bin=$(cygpath -w "$bin")
+        echo "BLOOD_STD_STORE=$(cygpath -w "$install/share/blood/std-store")" >> "$GITHUB_ENV"
+    fi
+    echo "$bin" >> "$GITHUB_PATH"
 else
-	printf '[setup] Go %s is already installed.\n' "$go_version"
+    line="export PATH=\"\$HOME/${bin#"$HOME/"}:\$PATH\""
+    if ! grep -Fqx "$line" "$HOME/.bash_profile" 2>/dev/null; then
+        printf '\n%s\n' "$line" >> "$HOME/.bash_profile"
+    fi
+    echo "Blood ready in $bin. Start a new login shell to use it."
 fi
-
-ln -sfn -- "$install_dir" "$current_link"
-export PATH="$current_link/bin:$PATH"
-
-profile_marker='# diffhance orb Go toolchain'
-if ! grep -Fqx "$profile_marker" "$HOME/.bash_profile" 2>/dev/null; then
-	cat >> "$HOME/.bash_profile" <<'EOF'
-
-# diffhance orb Go toolchain
-if [ -x "$HOME/.local/share/diffhance/go/bin/go" ]; then
-	case ":$PATH:" in
-		*":$HOME/.local/share/diffhance/go/bin:"*) ;;
-		*) export PATH="$HOME/.local/share/diffhance/go/bin:$PATH" ;;
-	esac
-fi
-EOF
-fi
-
-step_started=$SECONDS
-printf '[setup] Downloading Go module dependencies...\n'
-go mod download
-printf '[setup] Dependencies ready in %ss.\n' "$((SECONDS - step_started))"
-printf '[setup] Complete in %ss.\n' "$((SECONDS - setup_started))"

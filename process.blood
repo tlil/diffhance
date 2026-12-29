@@ -5,12 +5,13 @@ priv fn posix_quote(s: str) -> str {
     "'$escaped'"
 }
 
+priv fn windows_quote(s: str) -> str {
+    let escaped = s.replace("%", "%%").replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
 priv fn quote(s: str) -> str {
-    if std.os.target() is .Windows {
-        let escaped = s.replace("%", "%%").replace("\"", "\"\"")
-        return "\"$escaped\""
-    }
-    posix_quote(s)
+    if std.os.windows() { windows_quote(s) } else { posix_quote(s) }
 }
 
 priv fn shell(line: str, comspec: str) -> std.sys.Command {

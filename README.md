@@ -11,37 +11,31 @@ codes `diff(1)` does (0 = identical, 1 = differ, ≥2 = error).
 
 ## Install
 
-```sh
-go install github.com/tlil/diffhance@latest
-# or, from a clone:
-go build -o diffhance .
-```
+Download a [release binary](https://github.com/tlil/diffhance/releases/latest)
+for Linux (x86-64 or ARM64), macOS (Apple Silicon, macOS 15+), or Windows
+(x86-64 or ARM64). Windows support is experimental. Put `diffhance` or
+`diffhance.exe` on your `PATH`. Install `diff` and any preprocessors or
+renderers you use separately.
 
-The release binaries use only the Go standard library. They work on macOS,
-Linux, and Windows (`cmd /C` on Windows, `/bin/sh -c` elsewhere).
-
-### Blood build
-
-`blood/` is a standalone implementation of the same CLI. It needs
-[Blood 0.0.25](https://github.com/anomalyco/blood) to build, not Go.
-The compiler is pre-alpha; use the Go builds for the full release platform matrix.
+To build from source, install [Blood](https://github.com/anomalyco/blood)
+and the native build tools for your platform. `package.blood` pins the
+compiler version. From the repository root:
 
 ```sh
-(cd blood && blood build --release -o ../diffhance)
+blood build --release -o diffhance
 ./diffhance --help
 ```
 
-### Compare the implementations
+### Test and benchmark
 
-From the repo root on macOS or Linux, with Python 3, Git and standard shell tools:
+On macOS or Linux, with Python 3, Git and standard shell tools:
 
 ```sh
-mkdir -p dist
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/diffhance-go .
-(cd blood && blood test && blood check && blood lint && blood build --release -o ../dist/diffhance-blood)
-python3 parity_test.py dist/diffhance-go
-python3 parity_test.py dist/diffhance-blood
-python3 bench.py dist/diffhance-go dist/diffhance-blood --sequential dist/diffhance-blood
+blood test
+blood check
+blood lint
+python3 cli_test.py ./diffhance
+python3 bench.py ./diffhance --sequential ./diffhance
 ```
 
 The benchmark uses temporary fixtures and checks exit codes and matching stdout.
@@ -183,6 +177,8 @@ the direct `--diff hunk` backend instead when pair-by-pair review is preferable.
 | `--print-rules`                     | Print resolved rules to stdout, one per line, then exit                                                                  |
 | `--print-config-dirs`               | Print default config file locations checked, one per line, then exit                                                     |
 | `--no-color`                        | Don't auto-inject `--color=always` into the default `diff` backend                                                       |
+| `--sequential`                      | Finish left preprocessing before starting the right side.                                                               |
+| `--version`                         | Print the release name (`dev` for local builds).                                                                         |
 | `-h, --help`                        | Show help                                                                                                                |
 
 ## Rules config
@@ -207,9 +203,9 @@ Default locations:
 
 ## How preprocessing works
 
-The Blood build runs left and right preprocessing concurrently when both
+Diffhance runs left and right preprocessing concurrently when both
 sides have commands. Each side still runs its rules in order. Diagnostics
-are reported left first. Use `--sequential` (Blood only) when commands
+are reported left first. Use `--sequential` when commands
 share state or the right command must not run if the left fails.
 
 Each side is streamed through the preprocessor as

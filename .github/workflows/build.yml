@@ -13,73 +13,87 @@ permissions:
 jobs:
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    outputs:
+      release_name: ${{ steps.version.outputs.name }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          check-latest: true
+      - name: Install pinned Blood compiler
+        run: bash .agents/setup
 
-      - name: Run tests
-        run: go test ./...
+      - name: Test and check
+        run: |
+          blood test
+          blood check
+          blood lint
+          blood build --release -o diffhance
+          python3 cli_test.py ./diffhance
+
+      - name: Set release name
+        id: version
+        run: echo "name=$(date -u +%Y-%m)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     needs: test
+    env:
+      RELEASE_NAME: ${{ needs.test.outputs.release_name }}
+      BLOOD_CPU: generic
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-amd64
-            goos: linux
-            goarch: amd64
+            runner: ubuntu-24.04
+            triple: linux-x64
             binary: diffhance
           - target: linux-arm64
-            goos: linux
-            goarch: arm64
+            runner: ubuntu-24.04-arm
+            triple: linux-arm64
             binary: diffhance
           - target: windows-amd64
-            goos: windows
-            goarch: amd64
+            runner: windows-2022
+            triple: windows-x64
+            arch: x64
             binary: diffhance.exe
           - target: windows-arm64
-            goos: windows
-            goarch: arm64
+            runner: windows-2022
+            triple: windows-arm64
+            arch: amd64_arm64
             binary: diffhance.exe
           - target: macos-arm64
-            goos: darwin
-            goarch: arm64
+            runner: macos-15
+            triple: macos-arm64
             binary: diffhance
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Set up MSVC and Windows SDK
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
-          go-version-file: go.mod
-          check-latest: true
+          arch: ${{ matrix.arch }}
 
-      - name: Set release name
-        run: |
-          release_name="$(date -u +%Y-%m)-$(git rev-parse --short=7 HEAD)"
-          printf 'RELEASE_NAME=%s\n' "$release_name" >> "$GITHUB_ENV"
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: bash .agents/setup
 
       - name: Build binary
-        env:
-          CGO_ENABLED: 0
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+        shell: bash
         run: |
           mkdir -p "dist/${{ matrix.target }}"
-          go build -trimpath -ldflags="-s -w -X main.releaseName=$RELEASE_NAME" -o "dist/${{ matrix.target }}/${{ matrix.binary }}" .
+          sed -i.bak "/^priv const RELEASE_NAME:/s/dev/$RELEASE_NAME/" main.blood
+          binary="dist/${{ matrix.target }}/${{ matrix.binary }}"
+          blood build --release --target "${{ matrix.triple }}" -o "$binary"
+          if [[ "${{ matrix.target }}" != windows-arm64 ]]; then
+            test "$("$binary" --version)" = "$RELEASE_NAME"
+          fi
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
@@ -91,7 +105,9 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: build
+    needs: [test, build]
+    env:
+      RELEASE_NAME: ${{ needs.test.outputs.release_name }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -118,8 +134,7 @@ jobs:
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          short_sha="${GITHUB_SHA::7}"
-          tag="$(date -u +%Y-%m)-$short_sha"
+          tag="$RELEASE_NAME"
           {
             printf 'Automated release for commit `%s`.\n\n' "$GITHUB_SHA"
             printf '## Commit details:\n\n'
@@ -136,9 +151,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          short_sha="${GITHUB_SHA::7}"
-          release_name="$(date -u +%Y-%m)-$short_sha"
-          gh release create "$release_name" release-assets/* \
+          gh release create "$RELEASE_NAME" release-assets/* \
             --target "$GITHUB_SHA" \
-            --title "$release_name" \
+            --title "$RELEASE_NAME" \
             --notes-file release-notes.md
